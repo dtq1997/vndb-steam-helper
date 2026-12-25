@@ -1,0 +1,146 @@
+name: Update VNDB Steam Static Index & Deploy Pages
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      force_dump:
+        description: 'Force re-downloading full daily VNDB dump'
+        required: false
+        default: 'false'
+        type: string
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "vndb-index-pages"
+  cancel-in-progress: false
+
+jobs:
+  update_and_deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout main repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+
+      - name: Restore latest vndb_steam_index.json from index-data branch
+        id: restore
+        run: |
+          mkdir -p _prev
+          set +e
+          RAW_LS=$(git ls-remote --heads origin index-data)
+          LS_RC=$?
+          set -e
+          OLD_SHA=$(printf '%s\n' "$RAW_LS" | awk 'NR==1{print $1}')
+          echo "old_sha=${OLD_SHA}" >> "$GITHUB_OUTPUT"
+          if [ "$LS_RC" -eq 0 ] && [ -n "$OLD_SHA" ]; then
+            git fetch --depth=1 origin index-data
+            if git cat-file -e FETCH_HEAD:vndb_steam_index.json 2>/dev/null; then
+              git show FETCH_HEAD:vndb_steam_index.json > _prev/vndb_steam_index.json
+            fi
+          fi
+          if [ ! -f _prev/vndb_steam_index.json ] && [ -f data/vndb_steam_index.json ]; then
+            cp data/vndb_steam_index.json _prev/vndb_steam_index.json
+          fi
+
+      - name: Refresh VNDB -> Steam index (daily official dump + 6h incremental Kana delta)
+        if: github.event_name != 'push'
+        run: |
+          EXTRA=""
+          if [ "${{ inputs.force_dump }}" = "true" ]; then
+            EXTRA="--force-dump"
+          fi
+          python3 scripts/build_vndb_steam_index.py \
+            --prev _prev/vndb_steam_index.json \
+            --releases-url "https://dtq1997.github.io/game-archive/data/releases.json" \
+            --out data/vndb_steam_index.json \
+            $EXTRA
+
+      - name: On push, keep freshest valid index
+        if: github.event_name == 'push'
+        run: |
+          if [ -f _prev/vndb_steam_index.json ]; then
+            python3 -c '
+          import json, pathlib
+          p = pathlib.Path("_prev/vndb_steam_index.json")
+          m = pathlib.Path("data/vndb_steam_index.json")
+          try:
+              po = json.loads(p.read_text(encoding="utf-8"))
+              assert isinstance(po.get("vn"), dict) and len(po["vn"]) >= 5000
+          except Exception:
+              raise SystemExit(0)
+          if not m.is_file() or po.get("updated_at", "") >= json.loads(m.read_text(encoding="utf-8")).get("updated_at", ""):
+              m.write_text(p.read_text(encoding="utf-8"), encoding="utf-8")
+          '
+          fi
+
+      - name: Validate JSON & privacy guard
+        run: |
+          python3 -c '
+          import json, pathlib, re, sys
+          f = pathlib.Path("data/vndb_steam_index.json")
+          txt = f.read_text(encoding="utf-8")
+          obj = json.loads(txt)
+          assert isinstance(obj.get("vn"), dict) and len(obj["vn"]) >= 5000, "Invalid vn map"
+          for pat in (r"\b7656119\d{10}\b", r"gh[opsu]_[A-Za-z0-9_]{20,}", r"/Users/[A-Za-z0-9._-]+"):
+              if re.search(pat, txt):
+                  sys.exit(f"Privacy check blocked: {pat}")
+          print("Validated vndb_steam_index.json:", obj.get("stats"))
+          '
+
+      - name: Persist squashed index to orphan index-data branch
+        if: github.event_name != 'push'
+        run: |
+          REMOTE_URL=$(git config --get remote.origin.url)
+          AUTH_HEADER=$(git config --get http.https://github.com/.extraheader || true)
+          OLD_SHA="${{ steps.restore.outputs.old_sha }}"
+          WORK_TMP=$(mktemp -d)
+          trap 'rm -rf "$WORK_TMP"' EXIT
+          cp data/vndb_steam_index.json "$WORK_TMP/vndb_steam_index.json"
+          cd "$WORK_TMP"
+          git init -b index-data
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -n "$AUTH_HEADER" ]; then
+            git config http.https://github.com/.extraheader "$AUTH_HEADER"
+          fi
+          git add -A
+          git commit -m "Update VNDB Steam index ($(date -u +'%Y-%m-%dT%H:%M:%SZ'))"
+          if [ -n "$OLD_SHA" ]; then
+            git push --force-with-lease="refs/heads/index-data:${OLD_SHA}" "$REMOTE_URL" HEAD:refs/heads/index-data
+          else
+            git push "$REMOTE_URL" HEAD:refs/heads/index-data
+          fi
+
+      - name: Assemble Pages artifact
+        run: |
+          rm -rf _site
+          mkdir -p _site
+          cp index.html _site/
+          cp data/vndb_steam_index.json _site/vndb_steam_index.json
+          cp VNDB_Steam_Helper.user.js _site/VNDB_Steam_Helper.user.js
+          touch _site/.nojekyll
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v6
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: '_site'
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
